@@ -12,8 +12,8 @@ Turn any Android phone on your desk into a real-time **Liquid Glass** system mon
 ## Quick Start
 
 ```bash
-git clone https://github.com/devesh-666/phonebox-monitor.git
-cd phonebox-monitor
+git clone https://github.com/devesh-666/deskpanel-monitor.git
+cd deskpanel-monitor
 ./install.sh
 ```
 
