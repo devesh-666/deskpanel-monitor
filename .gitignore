@@ -1,0 +1,14 @@
+.env
+.env.*
+!.env.example
+accounts/
+logs/
+state/
+__pycache__/
+*.pyc
+.pytest_cache/
+aod-build/orig/
+aod-build/aligned.apk
+aod-build/unsigned.apk
+aod-build/stock.apk
+aod-build/*.idsig

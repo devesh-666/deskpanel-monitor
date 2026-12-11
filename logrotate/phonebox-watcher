@@ -1,0 +1,11 @@
+~/phonebox-monitor/logs/*.log {
+    daily
+    rotate 7
+    size 5M
+    compress
+    delaycompress
+    missingok
+    notifempty
+    copytruncate
+    su rday2618 rday2618
+}

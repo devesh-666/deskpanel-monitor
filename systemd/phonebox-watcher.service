@@ -1,0 +1,13 @@
+[Unit]
+Description=PhoneBox Local System, AI Quota & Download Watcher
+After=network.target
+
+[Service]
+Type=simple
+WorkingDirectory=%h/phonebox-monitor
+ExecStart=/usr/bin/python3 %h/phonebox-monitor/watcher.py --env %h/phonebox-monitor/.env
+Restart=always
+RestartSec=10
+
+[Install]
+WantedBy=default.target

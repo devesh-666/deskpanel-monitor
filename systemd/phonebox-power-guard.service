@@ -1,0 +1,13 @@
+[Unit]
+Description=PhoneBox Mobile Battery & Schedule Guard (30%->95%, 9AM-7PM)
+After=default.target
+
+[Service]
+Type=simple
+WorkingDirectory=%h/phonebox-monitor
+ExecStart=/usr/bin/python3 %h/phonebox-monitor/phone_power_guard.py --interval 300 --tz Asia/Kolkata
+Restart=always
+RestartSec=15
+
+[Install]
+WantedBy=default.target
