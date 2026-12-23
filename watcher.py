@@ -3,7 +3,7 @@
 PhoneBox Server Health Watcher & Visual Alerting Daemon (Local-Server Edition)
 - Polls Linux system metrics, live local server AI credits (agy /usage), and local server projects (no GitHub).
 - Pushes rolling time-series telemetry to PhoneBox (/api/push/pb_telemetry & /api/push/pb_alerts).
-- Sends rate-limited (1/hr/issue) visual HTML dashboard emails via Gmail SMTP + PhoneBox red banners (/api/notify).
+- Sends capped daily emails via Gmail SMTP (max 4 important + 1 summary/day) + real-time PhoneBox banners (/api/notify).
 """
 
 from __future__ import annotations
@@ -33,6 +33,7 @@ import time
 from typing import Callable, Optional
 import urllib.error
 import urllib.request
+from zoneinfo import ZoneInfo
 
 from accounts_vault import (
     PROVIDERS_ORDER,
@@ -62,6 +63,10 @@ class WatcherConfig:
     alert_from_name: str = "ARGES Server Monitor"
     alert_to_email: str = ""
     alert_cooldown_sec: int = 3600
+    daily_max_important_emails: int = 4
+    daily_max_summary_emails: int = 1
+    daily_summary_hour: int = 21
+    alert_tz: str = "UTC"
     cpu_high_pct: float = 90.0
     cpu_sustained_sec: int = 300
     cpu_spike_pct: float = 88.0
@@ -159,6 +164,10 @@ def config_from_env(env_file: Optional[Path] = None) -> WatcherConfig:
         alert_from_name=get("ALERT_FROM_NAME", "ARGES Server Monitor"),
         alert_to_email=get("ALERT_TO_EMAIL", ""),
         alert_cooldown_sec=int(get("ALERT_COOLDOWN_SEC", "3600")),
+        daily_max_important_emails=max(0, int(get("DAILY_MAX_IMPORTANT_EMAILS", "4"))),
+        daily_max_summary_emails=max(0, int(get("DAILY_MAX_SUMMARY_EMAILS", "1"))),
+        daily_summary_hour=min(23, max(0, int(get("DAILY_SUMMARY_HOUR", "21")))),
+        alert_tz=get("ALERT_TZ", "UTC").strip() or "UTC",
         cpu_high_pct=float(get("CPU_HIGH_PCT", "90.0")),
         cpu_sustained_sec=int(get("CPU_SUSTAINED_SEC", "300")),
         cpu_spike_pct=float(get("CPU_SPIKE_PCT", "88.0")),
@@ -584,17 +593,234 @@ class MetricEvaluator:
         return issues
 
 
+class DailyEmailBudget:
+    """Enforces a strict daily email cap (default: 4 important emails + 1 daily summary = 5/day)."""
+
+    def __init__(
+        self,
+        max_important: int = 4,
+        max_summary: int = 1,
+        summary_hour: int = 21,
+        tz_name: str = "UTC",
+        initial_state: Optional[dict] = None,
+    ):
+        self.max_important = max(0, int(max_important))
+        self.max_summary = max(0, int(max_summary))
+        self.summary_hour = min(23, max(0, int(summary_hour)))
+        self.tz_name = str(tz_name or "UTC").strip() or "UTC"
+        try:
+            self._tz = ZoneInfo(self.tz_name)
+        except Exception:
+            self.tz_name = "UTC"
+            self._tz = timezone.utc
+
+        st = initial_state or {}
+        self.day_key: str = str(st.get("day_key") or "")
+        self.important_sent: int = int(st.get("important_sent") or 0)
+        self.summary_sent_count: int = int(st.get("summary_sent_count") or (1 if st.get("summary_sent") else 0))
+        self.suppressed_count: int = int(st.get("suppressed_count") or 0)
+        self.sent_keys: list[str] = list(st.get("sent_keys") or [])
+        self.events: list[dict] = list(st.get("events") or [])[-100:]
+
+    @property
+    def summary_sent(self) -> bool:
+        return self.summary_sent_count >= max(1, self.max_summary) if self.max_summary > 0 else True
+
+    def _day_for(self, ts: float) -> datetime:
+        return datetime.fromtimestamp(ts, tz=self._tz)
+
+    def _rollover(self, ts: float) -> datetime:
+        dt = self._day_for(ts)
+        dk = dt.strftime("%Y-%m-%d")
+        if dk != self.day_key:
+            self.day_key = dk
+            self.important_sent = 0
+            self.summary_sent_count = 0
+            self.suppressed_count = 0
+            self.sent_keys = []
+            self.events = []
+        return dt
+
+    def export_state(self) -> dict:
+        return {
+            "day_key": self.day_key,
+            "important_sent": self.important_sent,
+            "summary_sent": self.summary_sent_count > 0,
+            "summary_sent_count": self.summary_sent_count,
+            "suppressed_count": self.suppressed_count,
+            "sent_keys": self.sent_keys[-50:],
+            "events": self.events[-100:],
+        }
+
+    def record_event(
+        self,
+        kind: str,
+        title: str,
+        summary: str,
+        severity: str = "info",
+        now: Optional[float] = None,
+        emailed: bool = False,
+        suppressed: bool = False,
+    ) -> None:
+        ts = float(now if now is not None else time.time())
+        self._rollover(ts)
+        if suppressed:
+            self.suppressed_count += 1
+        self.events.append(
+            {
+                "ts": ts,
+                "kind": kind,
+                "title": title,
+                "summary": summary,
+                "severity": severity,
+                "emailed": emailed,
+                "suppressed": suppressed,
+            }
+        )
+        if len(self.events) > 100:
+            self.events = self.events[-100:]
+
+    def try_claim_important(
+        self,
+        event_key: str,
+        title: str,
+        summary: str,
+        severity: str = "warn",
+        now: Optional[float] = None,
+    ) -> bool:
+        ts = float(now if now is not None else time.time())
+        self._rollover(ts)
+        if event_key in self.sent_keys:
+            self.record_event("ALERT", title, summary, severity, now=ts, emailed=False, suppressed=True)
+            return False
+        if self.important_sent >= self.max_important:
+            self.record_event("ALERT", title, summary, severity, now=ts, emailed=False, suppressed=True)
+            return False
+        self.sent_keys.append(event_key)
+        self.important_sent += 1
+        self.record_event("ALERT", title, summary, severity, now=ts, emailed=True, suppressed=False)
+        return True
+
+    def _build_digest_html(self, active_alerts: dict[str, dict], ts: float) -> str:
+        alerts_total = sum(1 for e in self.events if e.get("kind") == "ALERT")
+        resolved_total = sum(1 for e in self.events if e.get("kind") == "RESOLVED")
+        resets_total = sum(1 for e in self.events if e.get("kind") == "RESET")
+        total_cap = self.max_important + self.max_summary
+        planned_total = self.important_sent + min(self.max_summary, self.summary_sent_count + 1)
+
+        kpi_html = f"""
+              <table width="100%" cellpadding="0" cellspacing="0" style="margin-bottom:18px;border-collapse:separate;border-spacing:8px 0;">
+                <tr>
+                  <td align="center" style="background:rgba(56,189,248,0.10);border:1px solid rgba(56,189,248,0.30);border-radius:14px;padding:12px 6px;">
+                    <div style="font-size:18px;font-weight:800;color:#38BDF8;">{planned_total}/{total_cap}</div>
+                    <div style="font-size:10px;color:#94A3B8;letter-spacing:1px;text-transform:uppercase;margin-top:2px;">Emails Today</div>
+                  </td>
+                  <td align="center" style="background:rgba(245,158,11,0.10);border:1px solid rgba(245,158,11,0.30);border-radius:14px;padding:12px 6px;">
+                    <div style="font-size:18px;font-weight:800;color:#FBBF24;">{alerts_total}</div>
+                    <div style="font-size:10px;color:#94A3B8;letter-spacing:1px;text-transform:uppercase;margin-top:2px;">Alerts</div>
+                  </td>
+                  <td align="center" style="background:rgba(16,185,129,0.10);border:1px solid rgba(16,185,129,0.30);border-radius:14px;padding:12px 6px;">
+                    <div style="font-size:18px;font-weight:800;color:#34D399;">{resolved_total} / {resets_total}</div>
+                    <div style="font-size:10px;color:#94A3B8;letter-spacing:1px;text-transform:uppercase;margin-top:2px;">Resolved / Reset</div>
+                  </td>
+                  <td align="center" style="background:rgba(148,163,184,0.10);border:1px solid rgba(148,163,184,0.28);border-radius:14px;padding:12px 6px;">
+                    <div style="font-size:18px;font-weight:800;color:#E2E8F0;">{self.suppressed_count}</div>
+                    <div style="font-size:10px;color:#94A3B8;letter-spacing:1px;text-transform:uppercase;margin-top:2px;">Spam Blocked</div>
+                  </td>
+                </tr>
+              </table>"""
+
+        if active_alerts:
+            active_rows = "".join(
+                f"""<tr><td style="padding:8px 12px;border-bottom:1px solid rgba(255,255,255,0.06);font-size:12px;color:#FDE68A;"><b>{html_lib.escape(str(v.get('title') or k))}</b><br><span style="color:#94A3B8;">{html_lib.escape(str(v.get('summary') or ''))}</span></td></tr>"""
+                for k, v in list(active_alerts.items())[:8]
+            )
+        else:
+            active_rows = '<tr><td style="padding:10px 12px;font-size:12px;color:#6EE7B7;">No active issues right now — all systems nominal.</td></tr>'
+
+        event_rows_list = []
+        for ev in self.events[-12:]:
+            ev_dt = datetime.fromtimestamp(float(ev.get("ts") or ts), tz=self._tz).strftime("%I:%M %p").lstrip("0")
+            kind = str(ev.get("kind") or "EVENT")
+            badge_col = "#EF4444" if ev.get("severity") == "error" else ("#F59E0B" if ev.get("severity") == "warn" else "#10B981")
+            delivery = "MAILED" if ev.get("emailed") else ("DIGESTED" if ev.get("suppressed") else "LOGGED")
+            event_rows_list.append(
+                f"""<tr>
+                  <td style="padding:7px 12px;border-bottom:1px solid rgba(255,255,255,0.06);font-size:11px;color:#94A3B8;white-space:nowrap;">{ev_dt}</td>
+                  <td style="padding:7px 8px;border-bottom:1px solid rgba(255,255,255,0.06);font-size:11px;color:{badge_col};font-weight:700;">{html_lib.escape(kind)}</td>
+                  <td style="padding:7px 10px;border-bottom:1px solid rgba(255,255,255,0.06);font-size:12px;color:#E2E8F0;">{html_lib.escape(str(ev.get('title') or ''))}</td>
+                  <td align="right" style="padding:7px 12px;border-bottom:1px solid rgba(255,255,255,0.06);font-size:10px;color:#64748B;">{delivery}</td>
+                </tr>"""
+            )
+        if not event_rows_list:
+            event_rows_list.append('<tr><td style="padding:10px 12px;font-size:12px;color:#94A3B8;">Quiet day — no alerts, recoveries, or resets recorded.</td></tr>')
+
+        return f"""
+              {kpi_html}
+              <div style="font-size:11px;font-weight:700;letter-spacing:2px;color:#94A3B8;text-transform:uppercase;margin-bottom:8px;">Active Issues</div>
+              <table width="100%" cellpadding="0" cellspacing="0" style="background:rgba(255,255,255,0.03);border:1px solid rgba(255,255,255,0.10);border-radius:14px;overflow:hidden;margin-bottom:18px;">
+                {active_rows}
+              </table>
+              <div style="font-size:11px;font-weight:700;letter-spacing:2px;color:#94A3B8;text-transform:uppercase;margin-bottom:8px;">Today's Event Log (Latest 12)</div>
+              <table width="100%" cellpadding="0" cellspacing="0" style="background:rgba(255,255,255,0.03);border:1px solid rgba(255,255,255,0.10);border-radius:14px;overflow:hidden;margin-bottom:20px;">
+                {''.join(event_rows_list)}
+              </table>"""
+
+    def maybe_send_summary(
+        self,
+        send_email_fn: Callable[..., object],
+        snap: Optional[dict],
+        active_alerts: dict[str, dict],
+        now: Optional[float] = None,
+        host: Optional[str] = None,
+        force: bool = False,
+    ) -> bool:
+        ts = float(now if now is not None else time.time())
+        dt = self._rollover(ts)
+        if not force:
+            if self.max_summary <= 0 or self.summary_sent_count >= self.max_summary:
+                return False
+            if dt.hour < self.summary_hour:
+                return False
+        h = host or socket.gethostname()
+        subj = f"[DAILY SUMMARY] {self.day_key} ({self.important_sent}/{self.max_important} alerts, {self.suppressed_count} blocked) — {h}"
+        summary = (
+            f"Daily digest for {self.day_key} ({self.tz_name}): "
+            f"{self.important_sent}/{self.max_important} important alerts emailed, "
+            f"{self.suppressed_count} duplicate/extra alerts blocked, "
+            f"{len(active_alerts)} currently active."
+        )
+        meta = {
+            "tag": "DAILY SUMMARY",
+            "title": f"Daily Server Summary · {self.day_key}",
+            "summary": summary,
+            "ts": ts,
+            "snap": snap,
+            "extra_html": self._build_digest_html(active_alerts, ts),
+        }
+        try:
+            res = send_email_fn(subj, summary, "info", meta)
+        except TypeError:
+            res = send_email_fn(subj, summary, "info")
+        if res is False:
+            return False
+        self.summary_sent_count += 1
+        return True
+
+
 class AlertManager:
     def __init__(
         self,
         cooldown_sec: int,
-        send_email_fn: Callable[..., None],
+        send_email_fn: Callable[..., object],
         push_phone_fn: Callable[[str, str, str], None],
         initial_state: Optional[dict] = None,
+        email_budget: Optional[DailyEmailBudget] = None,
     ):
         self.cooldown_sec = cooldown_sec
         self.send_email_fn = send_email_fn
         self.push_phone_fn = push_phone_fn
+        self.email_budget = email_budget
         self.active: dict[str, dict] = dict((initial_state or {}).get("active", {}))
 
     def export_state(self) -> dict:
@@ -619,15 +845,19 @@ class AlertManager:
             dur_min = max(1, int(round((ts - float(prev.get("first_seen", ts))) / 60.0)))
             subj = f"[RESOLVED] {prev['title']} — {socket.gethostname()}"
             summary = f"Recovered after ~{dur_min} min (was: {prev['summary']})"
-            self._call_email(
-                subj,
-                summary,
-                "ok",
-                {"tag": "RESOLVED", "title": prev["title"], "summary": summary, "ts": ts, "snap": snap},
-            )
+            if self.email_budget is not None:
+                # Fold recoveries into the Daily Summary email instead of burning an important slot
+                self.email_budget.record_event("RESOLVED", prev["title"], summary, "ok", now=ts, emailed=False, suppressed=False)
+            else:
+                self._call_email(
+                    subj,
+                    summary,
+                    "ok",
+                    {"tag": "RESOLVED", "title": prev["title"], "summary": summary, "ts": ts, "snap": snap},
+                )
             self.push_phone_fn(f"RESOLVED: {prev['title']}", f"Recovered after {dur_min}m", "ok")
 
-        # 2. Active / new alerts (1-hour dedupe per issue)
+        # 2. Active / new alerts
         for key, issue in current_map.items():
             entry = self.active.get(key)
             if entry is None:
@@ -644,17 +874,28 @@ class AlertManager:
                 entry["severity"] = issue.severity
                 if (ts - float(entry.get("last_sent", 0.0))) >= self.cooldown_sec:
                     entry["last_sent"] = ts
-                    self._dispatch_alert(issue, ts, is_reminder=True, snap=snap)
+                    if self.email_budget is None:
+                        self._dispatch_alert(issue, ts, is_reminder=True, snap=snap)
 
     def _dispatch_alert(self, issue: AlertIssue, ts: float, is_reminder: bool, snap: Optional[dict]) -> None:
         tag = "REMINDER" if is_reminder else "ALERT"
         subj = f"[{tag}] {issue.title} — {socket.gethostname()}"
-        self._call_email(
-            subj,
-            issue.summary,
-            issue.severity,
-            {"tag": tag, "title": issue.title, "summary": issue.summary, "ts": ts, "snap": snap},
-        )
+        should_email = True
+        if self.email_budget is not None:
+            should_email = self.email_budget.try_claim_important(
+                event_key=issue.key,
+                title=issue.title,
+                summary=issue.summary,
+                severity=issue.severity,
+                now=ts,
+            )
+        if should_email:
+            self._call_email(
+                subj,
+                issue.summary,
+                issue.severity,
+                {"tag": tag, "title": issue.title, "summary": issue.summary, "ts": ts, "snap": snap},
+            )
         self.push_phone_fn(issue.title, issue.summary, issue.severity)
 
 
@@ -701,6 +942,9 @@ def build_visual_email_html(
     level: str,
     snap: Optional[dict],
     ts: float,
+    extra_html: str = "",
+    max_important: int = 4,
+    max_summary: int = 1,
 ) -> str:
     if level == "error":
         accent = "#EF4444"
@@ -712,6 +956,11 @@ def build_visual_email_html(
         glow = "rgba(245,158,11,0.18)"
         badge_bg = "rgba(245,158,11,0.18)"
         badge_txt = "WARNING"
+    elif tag == "DAILY SUMMARY":
+        accent = "#38BDF8"
+        glow = "rgba(56,189,248,0.18)"
+        badge_bg = "rgba(56,189,248,0.16)"
+        badge_txt = "DAILY SUMMARY"
     else:
         accent = "#10B981"
         glow = "rgba(16,185,129,0.18)"
@@ -771,6 +1020,8 @@ def build_visual_email_html(
                 <div style="font-size:14px;color:#CBD5E1;line-height:1.55;">{html_lib.escape(summary)}</div>
               </div>
 
+              {extra_html}
+
               <!-- Visual Telemetry Bars -->
               <div style="font-size:11px;font-weight:700;letter-spacing:2px;color:#94A3B8;text-transform:uppercase;margin-bottom:10px;">Live Server Telemetry Snapshot</div>
               <table width="100%" cellpadding="0" cellspacing="0" style="background:rgba(255,255,255,0.03);border:1px solid rgba(255,255,255,0.10);border-radius:18px;overflow:hidden;">
@@ -780,7 +1031,7 @@ def build_visual_email_html(
               <!-- Footer -->
               <div style="margin-top:24px;padding-top:16px;border-top:1px solid rgba(255,255,255,0.07);text-align:center;font-size:11px;color:#64748B;line-height:1.7;">
                 Sent directly by <b style="color:#E2E8F0;">{html_lib.escape(brand_name)}</b> on <b style="color:#E2E8F0;">{html_lib.escape(host)}</b><br>
-                Rate-limited to 1 alert/hour per issue &middot; Automatic recovery notice enabled
+                Daily cap: max {max_important} important + {max_summary} summary ({max_important + max_summary}/day) &middot; Phone banners stay live
               </div>
             </td>
           </tr>
@@ -828,6 +1079,9 @@ def send_gmail_smtp(
         level=level,
         snap=snap,
         ts=ts,
+        extra_html=str(m.get("extra_html") or ""),
+        max_important=cfg.daily_max_important_emails,
+        max_summary=cfg.daily_max_summary_emails,
     )
     msg.add_alternative(html, subtype="html")
 
@@ -2202,12 +2456,14 @@ class QuotaResetNotifier:
 
     def __init__(
         self,
-        send_email_fn: Callable[..., None],
+        send_email_fn: Callable[..., object],
         push_phone_fn: Callable[[str, str, str], None],
         initial_state: Optional[dict] = None,
+        email_budget: Optional[DailyEmailBudget] = None,
     ):
         self.send_email_fn = send_email_fn
         self.push_phone_fn = push_phone_fn
+        self.email_budget = email_budget
         self.seen: dict[str, dict] = dict(initial_state or {})
 
     def process(self, snap: dict, now: Optional[float] = None) -> list[str]:
@@ -2232,21 +2488,31 @@ class QuotaResetNotifier:
                 if (jumped_up or recovered_low or window_rolled) and (ts - last_notified) >= 300.0:
                     subj = f"[AI LIMIT RESET] {provider} Ready ({rem_f:.1f}% left) — {socket.gethostname()}"
                     summary = f"{provider} credits reset from {prev_rem:.1f}% to {rem_f:.1f}% and are ready to use."
-                    try:
-                        self.send_email_fn(
-                            subj,
-                            summary,
-                            "ok",
-                            {
-                                "tag": "RESET READY",
-                                "title": f"{provider} Credits Reset & Ready",
-                                "summary": summary,
-                                "ts": ts,
-                                "snap": snap,
-                            },
+                    should_email = True
+                    if self.email_budget is not None:
+                        should_email = self.email_budget.try_claim_important(
+                            event_key=f"reset:{bid}",
+                            title=f"{provider} Credits Reset & Ready",
+                            summary=summary,
+                            severity="ok",
+                            now=ts,
                         )
-                    except TypeError:
-                        self.send_email_fn(subj, summary, "ok")
+                    if should_email:
+                        try:
+                            self.send_email_fn(
+                                subj,
+                                summary,
+                                "ok",
+                                {
+                                    "tag": "RESET READY",
+                                    "title": f"{provider} Credits Reset & Ready",
+                                    "summary": summary,
+                                    "ts": ts,
+                                    "snap": snap,
+                                },
+                            )
+                        except TypeError:
+                            self.send_email_fn(subj, summary, "ok")
                     self.push_phone_fn(f"{provider} Credits Reset", f"Ready to use ({rem_f:.1f}% left)", "ok")
                     prev["notified_at"] = ts
                     notified.append(bid)
@@ -2264,8 +2530,8 @@ def main() -> int:
     parser.add_argument("--once", action="store_true", help="Run a single poll cycle and exit")
     parser.add_argument(
         "--simulate",
-        choices=["cpu", "disk", "site", "recover", "test-email"],
-        help="Simulate a failure or send a visual test email",
+        choices=["cpu", "disk", "site", "recover", "test-email", "daily-summary"],
+        help="Simulate a failure or send a visual test/summary email",
     )
     args = parser.parse_args()
 
@@ -2281,17 +2547,39 @@ def main() -> int:
                 collector.history[k] = saved["history"][k][-cfg.history_points :]
 
     evaluator = MetricEvaluator(cfg)
+    email_budget = DailyEmailBudget(
+        max_important=cfg.daily_max_important_emails,
+        max_summary=cfg.daily_max_summary_emails,
+        summary_hour=cfg.daily_summary_hour,
+        tz_name=cfg.alert_tz,
+        initial_state=saved.get("email_budget"),
+    )
+    email_fn = lambda subj, body, lvl, meta=None: send_gmail_smtp(cfg, subj, body, lvl, logger, meta)
     manager = AlertManager(
         cooldown_sec=cfg.alert_cooldown_sec,
-        send_email_fn=lambda subj, body, lvl, meta=None: send_gmail_smtp(cfg, subj, body, lvl, logger, meta),
+        send_email_fn=email_fn,
         push_phone_fn=lambda title, txt, lvl: push_phone_notification(cfg, title, txt, lvl, logger),
         initial_state=saved.get("alerts"),
+        email_budget=email_budget,
     )
     reset_notifier = QuotaResetNotifier(
-        send_email_fn=lambda subj, body, lvl, meta=None: send_gmail_smtp(cfg, subj, body, lvl, logger, meta),
+        send_email_fn=email_fn,
         push_phone_fn=lambda title, txt, lvl: push_phone_notification(cfg, title, txt, lvl, logger),
         initial_state=saved.get("quota_resets"),
+        email_budget=email_budget,
     )
+
+    if args.simulate == "daily-summary":
+        snap = collector.collect()
+        ok_mail = email_budget.maybe_send_summary(
+            send_email_fn=email_fn,
+            snap=snap,
+            active_alerts=manager.active,
+            now=snap["ts"],
+            host=socket.gethostname(),
+            force=True,
+        )
+        return 0 if ok_mail else 1
 
     if args.simulate == "test-email":
         snap = collector.collect()
@@ -2322,11 +2610,19 @@ def main() -> int:
         issues = evaluator.evaluate(snap)
         manager.process(issues, now=snap["ts"], snap=snap)
         reset_notifier.process(snap, now=snap["ts"])
+        email_budget.maybe_send_summary(
+            send_email_fn=email_fn,
+            snap=snap,
+            active_alerts=manager.active,
+            now=snap["ts"],
+            host=socket.gethostname(),
+        )
         push_dashboard_telemetry(cfg, snap, manager.active, logger)
         save_state(
             state_path,
             {
                 "alerts": manager.export_state(),
+                "email_budget": email_budget.export_state(),
                 "history": collector.history,
                 "accounts": collector.accounts,
                 "quota_resets": reset_notifier.seen,
@@ -2350,6 +2646,13 @@ def main() -> int:
             issues = evaluator.evaluate(snap)
             manager.process(issues, now=snap["ts"], snap=snap)
             reset_notifier.process(snap, now=snap["ts"])
+            email_budget.maybe_send_summary(
+                send_email_fn=email_fn,
+                snap=snap,
+                active_alerts=manager.active,
+                now=snap["ts"],
+                host=socket.gethostname(),
+            )
 
             with slow_lock:
                 slow_cache = {
@@ -2370,6 +2673,7 @@ def main() -> int:
                 state_path,
                 {
                     "alerts": manager.export_state(),
+                    "email_budget": email_budget.export_state(),
                     "history": collector.history,
                     "accounts": collector.accounts,
                     "quota_resets": reset_notifier.seen,
@@ -2377,7 +2681,7 @@ def main() -> int:
                 },
             )
             logger.info(
-                "Cycle ok: CPU=%.1f%% RAM=%.1f%% Temp=%s°C Disk=%.1f%% Quotas=%d Downloads=%d ActiveAlerts=%d",
+                "Cycle ok: CPU=%.1f%% RAM=%.1f%% Temp=%s°C Disk=%.1f%% Quotas=%d Downloads=%d ActiveAlerts=%d Mail=%d/%d",
                 snap["cpu_pct"],
                 snap["ram_pct"],
                 snap["cpu_temp_c"],
@@ -2385,6 +2689,8 @@ def main() -> int:
                 len(snap["quotas"]),
                 len(snap["active_downloads"]),
                 len(manager.active),
+                email_budget.important_sent + email_budget.summary_sent_count,
+                email_budget.max_important + email_budget.max_summary,
             )
         except Exception as exc:
             logger.exception("Watcher slow cycle error: %s", exc)

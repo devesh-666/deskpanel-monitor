@@ -400,3 +400,161 @@ def test_quota_reset_notifier_sends_mail_once_on_reset():
     s3 = {"ts": 2030.0, "quotas": [{"id": "kimi-5h", "provider": "Kimi · 5H", "remaining_pct": 100.0, "reset_time": "2026-12-10T16:00:00Z"}]}
     assert rn.process(s3, now=2030.0) == []
     assert len(emails) == 1
+
+
+def test_daily_email_budget_caps_important_at_4_and_summary_at_1():
+    from datetime import datetime, timezone
+    from watcher import DailyEmailBudget, QuotaResetNotifier
+
+    sent = []
+    banners = []
+    budget = DailyEmailBudget(
+        max_important=4,
+        max_summary=1,
+        summary_hour=21,
+        tz_name="UTC",
+    )
+    mgr = AlertManager(
+        cooldown_sec=3600,
+        send_email_fn=lambda s, b, l, m=None: sent.append((s, b, l, m)) or True,
+        push_phone_fn=lambda t, txt, l: banners.append((t, txt, l)),
+        email_budget=budget,
+    )
+    rn = QuotaResetNotifier(
+        send_email_fn=lambda s, b, l, m=None: sent.append((s, b, l, m)) or True,
+        push_phone_fn=lambda t, txt, l: banners.append((t, txt, l)),
+        email_budget=budget,
+    )
+
+    t0 = datetime(2026, 12, 23, 8, 0, 0, tzinfo=timezone.utc).timestamp()
+
+    # 6 distinct alerts + 1 reminder + 1 resolution -> only 4 important emails sent!
+    issues = [
+        AlertIssue(key=f"issue:{i}", title=f"Issue {i}", summary=f"Summary {i}", severity="error")
+        for i in range(6)
+    ]
+    mgr.process(issues, now=t0, snap=healthy_snapshot(t0))
+    assert len(sent) == 4
+    assert budget.important_sent == 4
+    assert budget.suppressed_count == 2
+    # Phone banners still fire for all 6 alerts
+    assert len(banners) == 6
+
+    # Hourly reminder (>1h later) sends NO email
+    mgr.process(issues, now=t0 + 4000.0, snap=healthy_snapshot(t0 + 4000.0))
+    assert len(sent) == 4
+
+    # Recovery sends NO email (logged to daily summary instead)
+    mgr.process([], now=t0 + 4500.0, snap=healthy_snapshot(t0 + 4500.0))
+    assert len(sent) == 4
+
+    # AI limit reset after cap is also suppressed from email until tomorrow
+    rn.process({"ts": t0 + 4600.0, "quotas": [{"id": "g5", "provider": "Gemini · 5H", "remaining_pct": 10.0}]}, now=t0 + 4600.0)
+    rn.process({"ts": t0 + 4700.0, "quotas": [{"id": "g5", "provider": "Gemini · 5H", "remaining_pct": 100.0}]}, now=t0 + 4700.0)
+    assert len(sent) == 4
+
+    # Before summary hour (20:59 UTC): no summary sent
+    t_before = datetime(2026, 12, 23, 20, 59, 0, tzinfo=timezone.utc).timestamp()
+    assert budget.maybe_send_summary(
+        send_email_fn=lambda s, b, l, m=None: sent.append((s, b, l, m)) or True,
+        snap=healthy_snapshot(t_before),
+        active_alerts=mgr.active,
+        now=t_before,
+        host="test-host",
+    ) is False
+    assert len(sent) == 4
+
+    # At summary hour (21:00 UTC): sends EXACTLY 1 summary email (total = 5/day)
+    t_sum = datetime(2026, 12, 23, 21, 0, 0, tzinfo=timezone.utc).timestamp()
+    assert budget.maybe_send_summary(
+        send_email_fn=lambda s, b, l, m=None: sent.append((s, b, l, m)) or True,
+        snap=healthy_snapshot(t_sum),
+        active_alerts=mgr.active,
+        now=t_sum,
+        host="test-host",
+    ) is True
+    assert len(sent) == 5
+    assert "DAILY SUMMARY" in sent[-1][0]
+    assert sent[-1][3]["tag"] == "DAILY SUMMARY"
+
+    # Calling again same day does NOT send a second summary
+    assert budget.maybe_send_summary(
+        send_email_fn=lambda s, b, l, m=None: sent.append((s, b, l, m)) or True,
+        snap=healthy_snapshot(t_sum + 300.0),
+        active_alerts=mgr.active,
+        now=t_sum + 300.0,
+        host="test-host",
+    ) is False
+    assert len(sent) == 5
+
+    # Next calendar day resets cleanly and allows new important alerts again
+    t_next = datetime(2026, 12, 24, 9, 0, 0, tzinfo=timezone.utc).timestamp()
+    mgr.process([AlertIssue(key="issue:0", title="Issue 0", summary="Back again", severity="error")], now=t_next, snap=healthy_snapshot(t_next))
+    assert len(sent) == 6
+    assert budget.day_key == "2026-12-24"
+    assert budget.important_sent == 1
+    assert budget.summary_sent is False
+
+
+def test_daily_email_budget_dedupes_flapping_issue_same_day():
+    from datetime import datetime, timezone
+    from watcher import DailyEmailBudget
+
+    sent = []
+    budget = DailyEmailBudget(max_important=4, max_summary=1, summary_hour=21, tz_name="UTC")
+    mgr = AlertManager(
+        cooldown_sec=3600,
+        send_email_fn=lambda s, b, l, m=None: sent.append((s, b, l, m)) or True,
+        push_phone_fn=lambda t, txt, l: None,
+        email_budget=budget,
+    )
+    t0 = datetime(2026, 12, 23, 10, 0, 0, tzinfo=timezone.utc).timestamp()
+    flap = AlertIssue(key="agent_down", title="PhoneBox Agent Unreachable", summary="Down", severity="error")
+
+    mgr.process([flap], now=t0)
+    mgr.process([], now=t0 + 60.0)
+    mgr.process([flap], now=t0 + 120.0)
+    mgr.process([], now=t0 + 180.0)
+    mgr.process([flap], now=t0 + 240.0)
+
+    # Same issue flapping all day sends at most 1 email (not 5!)
+    assert len(sent) == 1
+    assert budget.important_sent == 1
+
+
+def test_daily_email_budget_state_roundtrip():
+    from datetime import datetime, timezone
+    from watcher import DailyEmailBudget
+
+    t0 = datetime(2026, 12, 23, 15, 0, 0, tzinfo=timezone.utc).timestamp()
+    b1 = DailyEmailBudget(max_important=4, max_summary=1, summary_hour=21, tz_name="UTC")
+    assert b1.try_claim_important("k1", "Alert 1", "Sum 1", "error", now=t0) is True
+    assert b1.try_claim_important("k2", "Alert 2", "Sum 2", "warn", now=t0) is True
+    exported = b1.export_state()
+
+    b2 = DailyEmailBudget(max_important=4, max_summary=1, summary_hour=21, tz_name="UTC", initial_state=exported)
+    assert b2.important_sent == 2
+    assert b2.try_claim_important("k1", "Alert 1", "Sum 1", "error", now=t0 + 60.0) is False
+    assert b2.try_claim_important("k3", "Alert 3", "Sum 3", "error", now=t0 + 60.0) is True
+    assert b2.try_claim_important("k4", "Alert 4", "Sum 4", "error", now=t0 + 60.0) is True
+    assert b2.try_claim_important("k5", "Alert 5", "Sum 5", "error", now=t0 + 60.0) is False
+    assert b2.suppressed_count == 2
+
+
+def test_daily_summary_html_contains_digest_metrics():
+    from watcher import build_visual_email_html
+
+    html = build_visual_email_html(
+        brand_name="ARGES Server Monitor",
+        host="desk-host",
+        tag="DAILY SUMMARY",
+        title="Daily Summary · 2026-12-23",
+        summary="4/4 important alerts sent · 7 suppressed · 1 summary",
+        level="info",
+        snap=healthy_snapshot(1000.0),
+        ts=1000.0,
+        extra_html="<div>Suppressed 7 duplicate emails</div>",
+    )
+    assert "DAILY SUMMARY" in html
+    assert "Suppressed 7 duplicate emails" in html
+    assert "max 4 important" in html.lower()

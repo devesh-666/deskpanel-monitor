@@ -6,6 +6,7 @@ Turn any Android phone on your desk into a real-time **Liquid Glass** system mon
 - **Real-Time (~1s) System Telemetry**: Live CPU (overall + per-core), RAM & swap, CPU/iGPU temperature & clock, storage, network RX/TX sparklines, and top processes.
 - **Live Resource Downloads ("What" + "Where")**: Tracks active HuggingFace models, Ollama pulls, `.part`/`.crdownload` files, and CLI downloads (`wget`, `curl`, `aria2c`, `pip`, `uv`, `npm`, `apt`, `hf`), showing **what** is downloading, **where** on your system it is saving, size, and `MB/s` speed.
 - **Multi-Provider AI Usage & Instant Account Switching**: Monitors Antigravity (`agy`), Codex, Claude, and Kimi quotas with 5H / Weekly / Monthly graphs, exact 12h reset times, and **0ms UI + CLI account switching** (`agy-switch` or tap any account in the popup).
+- **Anti-Spam Daily Email Budget (5/day max)**: Optional Gmail SMTP alerting strictly capped at **4 important emails + 1 daily summary email** per day (default `21:00`), while keeping phone banners real-time.
 - **Local Android App + AOD**: Includes `aod-build/phonebox-liquid-aod.apk` with iOS-style Always-On Display, tap-to-wake dashboard, mobile battery % + charging animation, and `phone_power_guard.py` (`<30% -> >95%` & `9AM-7PM` schedule guard).
 - **Downloaded & Served Only From Your System**: Install directly over USB (`adb`) or download the APK from your own PC over LAN using `./serve-apk.sh` — no external app stores or third-party servers.
 
